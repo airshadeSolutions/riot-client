@@ -57,6 +57,21 @@ describe('RiotGatewayClient', () => {
     expect(fetchMock.mock.calls[0][1].headers['x-priority']).toBe('high');
   });
 
+  it('sends numeric priority and per-request job context', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({}));
+    await client().getMatch('europe', 'm', {
+      priority: 95,
+      job: { jobId: 'job-1', workflowId: 'workflow-1', jobType: 'fetch_match', workerId: 'worker-1', origin: 'interactive' },
+    });
+    const headers = fetchMock.mock.calls[0][1].headers;
+    expect(headers['x-priority']).toBe('95');
+    expect(headers['x-airshade-job-id']).toBe('job-1');
+    expect(headers['x-airshade-workflow-id']).toBe('workflow-1');
+    expect(headers['x-airshade-job-type']).toBe('fetch_match');
+    expect(headers['x-airshade-worker-id']).toBe('worker-1');
+    expect(headers['x-airshade-origin']).toBe('interactive');
+  });
+
   it('surfaces 429 with retryAfterSeconds from Retry-After', async () => {
     fetchMock.mockResolvedValue(
       jsonResponse('rate limited', {

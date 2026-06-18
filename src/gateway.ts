@@ -16,6 +16,21 @@ export interface GatewayFailure {
 
 export type GatewayResult<T> = { ok: true; data: T } | GatewayFailure;
 
+export type GatewayPriority = number | 'high' | 'normal';
+
+export interface GatewayJobContext {
+  jobId?: string;
+  workflowId?: string;
+  jobType?: string;
+  workerId?: string;
+  origin?: 'interactive' | 'manual' | 'scheduled' | 'snowball' | string;
+}
+
+export interface GatewayRequestOptions {
+  priority?: GatewayPriority;
+  job?: GatewayJobContext;
+}
+
 export interface RiotGatewayClientConfig {
   /**
    * Base URL of the riot-gateway in PATH mode. Requests go to
@@ -25,8 +40,10 @@ export interface RiotGatewayClientConfig {
   baseUrl: string;
   /** Sent as `x-airshade-service`, identifying the caller to the gateway. */
   serviceName: string;
-  /** `'high'` sends `x-priority: high` for the gateway priority queue. */
-  priority?: 'high' | 'normal';
+  /** Numeric 0..100 priority. Legacy `high` and `normal` remain supported. */
+  priority?: GatewayPriority;
+  /** Default orchestration context attached to every request. */
+  job?: GatewayJobContext;
   /** Extra headers merged into every request. */
   defaultHeaders?: Record<string, string>;
   /** Per-request timeout in ms. Defaults to 10000. */
@@ -44,14 +61,17 @@ export class RiotGatewayClient {
   private readonly baseUrl: string;
   private readonly headers: Record<string, string>;
   private readonly timeoutMs: number;
+  private readonly priority: GatewayPriority | undefined;
+  private readonly job: GatewayJobContext | undefined;
 
   constructor(config: RiotGatewayClientConfig) {
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
     this.timeoutMs = config.timeoutMs ?? 10000;
+    this.priority = config.priority;
+    this.job = config.job;
     this.headers = {
       accept: 'application/json',
       'x-airshade-service': config.serviceName,
-      ...(config.priority === 'high' ? { 'x-priority': 'high' } : {}),
       ...config.defaultHeaders,
     };
   }
@@ -65,6 +85,7 @@ export class RiotGatewayClient {
     routingValue: string,
     path: string,
     params?: QueryParams,
+    options?: GatewayRequestOptions,
   ): Promise<GatewayResult<T>> {
     const url = new URL(`${this.baseUrl}/${routingValue}${path}`);
     for (const [key, value] of Object.entries(params ?? {})) {
@@ -76,7 +97,7 @@ export class RiotGatewayClient {
 
     let response: Response;
     try {
-      response = await fetch(url, { headers: this.headers, signal: controller.signal });
+      response = await fetch(url, { headers: this.requestHeaders(options), signal: controller.signal });
     } catch (error) {
       const aborted = error instanceof Error && error.name === 'AbortError';
       return {
@@ -106,33 +127,51 @@ export class RiotGatewayClient {
     }
   }
 
+  private requestHeaders(options?: GatewayRequestOptions): Record<string, string> {
+    const priority = options?.priority ?? this.priority;
+    const job = { ...this.job, ...options?.job };
+    if (typeof priority === 'number' && (!Number.isInteger(priority) || priority < 0 || priority > 100)) {
+      throw new RangeError('Gateway priority must be an integer between 0 and 100');
+    }
+    return {
+      ...this.headers,
+      ...(priority !== undefined ? { 'x-priority': String(priority) } : {}),
+      ...(job.jobId ? { 'x-airshade-job-id': job.jobId } : {}),
+      ...(job.workflowId ? { 'x-airshade-workflow-id': job.workflowId } : {}),
+      ...(job.jobType ? { 'x-airshade-job-type': job.jobType } : {}),
+      ...(job.workerId ? { 'x-airshade-worker-id': job.workerId } : {}),
+      ...(job.origin ? { 'x-airshade-origin': job.origin } : {}),
+    };
+  }
+
   // --- Thin endpoint helpers (raw passthrough, no validation) ---------------
   // Big payloads default to `unknown`; bring your own type via the generic.
 
   /** account-v1 — regional routing (cluster). */
-  getAccountByPuuid<T = Account>(cluster: string, puuid: string): Promise<GatewayResult<T>> {
-    return this.get<T>(cluster, ENDPOINTS.ACCOUNT_BY_PUUID.replace('{puuid}', enc(puuid)));
+  getAccountByPuuid<T = Account>(cluster: string, puuid: string, options?: GatewayRequestOptions): Promise<GatewayResult<T>> {
+    return this.get<T>(cluster, ENDPOINTS.ACCOUNT_BY_PUUID.replace('{puuid}', enc(puuid)), undefined, options);
   }
 
   getAccountByRiotId<T = Account>(
     cluster: string,
     gameName: string,
     tagLine: string,
+    options?: GatewayRequestOptions,
   ): Promise<GatewayResult<T>> {
     return this.get<T>(
       cluster,
       ENDPOINTS.ACCOUNT_BY_RIOT_ID.replace('{gameName}', enc(gameName)).replace(
         '{tagLine}',
         enc(tagLine),
-      ),
+      ), undefined, options,
     );
   }
 
   /** summoner-v4 — platform routing. */
-  getSummonerByPuuid<T = Summoner>(platform: string, puuid: string): Promise<GatewayResult<T>> {
+  getSummonerByPuuid<T = Summoner>(platform: string, puuid: string, options?: GatewayRequestOptions): Promise<GatewayResult<T>> {
     return this.get<T>(
       platform,
-      ENDPOINTS.SUMMONER_BY_PUUID.replace('{encryptedPUUID}', enc(puuid)),
+      ENDPOINTS.SUMMONER_BY_PUUID.replace('{encryptedPUUID}', enc(puuid)), undefined, options,
     );
   }
 
@@ -140,10 +179,11 @@ export class RiotGatewayClient {
   getLeagueEntriesByPuuid<T = LeagueEntry[]>(
     platform: string,
     puuid: string,
+    options?: GatewayRequestOptions,
   ): Promise<GatewayResult<T>> {
     return this.get<T>(
       platform,
-      ENDPOINTS.LEAGUE_ENTRIES_BY_PUUID.replace('{encryptedPUUID}', enc(puuid)),
+      ENDPOINTS.LEAGUE_ENTRIES_BY_PUUID.replace('{encryptedPUUID}', enc(puuid)), undefined, options,
     );
   }
 
@@ -154,11 +194,12 @@ export class RiotGatewayClient {
     tier: string,
     division: string,
     page = 1,
+    options?: GatewayRequestOptions,
   ): Promise<GatewayResult<T>> {
     const path = ENDPOINTS.LEAGUE_EXP_ENTRIES.replace('{queue}', enc(queue))
       .replace('{tier}', enc(tier))
       .replace('{division}', enc(division));
-    return this.get<T>(platform, path, { page });
+    return this.get<T>(platform, path, { page }, options);
   }
 
   /** match-v5 ids — regional routing (cluster). */
@@ -166,30 +207,32 @@ export class RiotGatewayClient {
     cluster: string,
     puuid: string,
     options: MatchHistoryOptions = {},
+    requestOptions?: GatewayRequestOptions,
   ): Promise<GatewayResult<T>> {
     return this.get<T>(cluster, ENDPOINTS.MATCHES_BY_PUUID.replace('{puuid}', enc(puuid)), {
       ...options,
-    });
+    }, requestOptions);
   }
 
   /** match-v5 — regional routing (cluster). */
-  getMatch<T = unknown>(cluster: string, matchId: string): Promise<GatewayResult<T>> {
-    return this.get<T>(cluster, ENDPOINTS.MATCH_BY_ID.replace('{matchId}', enc(matchId)));
+  getMatch<T = unknown>(cluster: string, matchId: string, options?: GatewayRequestOptions): Promise<GatewayResult<T>> {
+    return this.get<T>(cluster, ENDPOINTS.MATCH_BY_ID.replace('{matchId}', enc(matchId)), undefined, options);
   }
 
   /** match-v5 timeline — regional routing (cluster). */
-  getMatchTimeline<T = unknown>(cluster: string, matchId: string): Promise<GatewayResult<T>> {
-    return this.get<T>(cluster, ENDPOINTS.MATCH_TIMELINE_BY_ID.replace('{matchId}', enc(matchId)));
+  getMatchTimeline<T = unknown>(cluster: string, matchId: string, options?: GatewayRequestOptions): Promise<GatewayResult<T>> {
+    return this.get<T>(cluster, ENDPOINTS.MATCH_TIMELINE_BY_ID.replace('{matchId}', enc(matchId)), undefined, options);
   }
 
   /** spectator-v5 — platform routing. */
   getActiveGameByPuuid<T = CurrentGame>(
     platform: string,
     puuid: string,
+    options?: GatewayRequestOptions,
   ): Promise<GatewayResult<T>> {
     return this.get<T>(
       platform,
-      ENDPOINTS.CURRENT_GAME_BY_SUMMONER.replace('{encryptedPUUID}', enc(puuid)),
+      ENDPOINTS.CURRENT_GAME_BY_SUMMONER.replace('{encryptedPUUID}', enc(puuid)), undefined, options,
     );
   }
 }
